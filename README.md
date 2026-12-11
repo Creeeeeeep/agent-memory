@@ -182,6 +182,8 @@ agent-memory/
 └── README.md
 ```
 
+索引的构造与规模见 [docs/indexes.md](docs/indexes.md)。
+
 ## License
 
 MIT
