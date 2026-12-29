@@ -12,7 +12,7 @@
 
 对比要点（对应 README 第 4 节）：
     直接把整句问句丢进检索（--raw），"上次/说的/后来" 这类词没有区分度，
-    真正的关键词（住处）又不以原词出现，命中率很差；
+    这条示例里“住处”没有以原词出现，整句查询没有结果；
     先抽关键词、再做同义词扩展，同一个问题就能命中文档。
 """
 
@@ -49,10 +49,11 @@ STOP_WORDS = {
 
 # 极小的同义词表：演示「抽词 + 扩展」，不是通用词库
 SYNONYMS = {
-    "住处": ["房子", "租"],
+    "住处": ["房子", "租房"],
+    "租": ["租房", "房子"],
     "房": ["房子"],
-    "车票": ["改签", "待"],
-    "咖啡": ["浅烘", "喝"],
+    "车票": ["改签"],
+    "咖啡": ["浅烘"],
     "镜头": ["相机", "35mm"],
     "星图": ["粒子", "星系"],
     "门控": ["证据", "候选"],
@@ -69,57 +70,68 @@ def tokenize(text):
     tokens = set()
     for word in WORD_RE.findall(text.lower()):
         tokens.add(word)
-    han = "".join(ch for ch in text if "\u4e00" <= ch <= "\u9fff")
-    for i in range(len(han) - 1):
-        tokens.add(han[i:i + 2])
+    # 只在连续的汉字段内切分，避免跨标点、英文或数字造词。
+    for segment in re.findall(r"[\u4e00-\u9fff]+", text):
+        for i in range(len(segment) - 1):
+            tokens.add(segment[i:i + 2])
     return tokens
 
 
-def extract_keywords(question):
-    """问句 -> 关键词集合：先抠掉口头语/虚词，再按标点切分，最后做同义扩展。"""
+def extract_keywords(question, *, expand=True):
+    """剔除口头语，再按需扩展。单字只允许通过词表映射为可索引词。"""
     text = question
-    for word in sorted(STOP_WORDS, key=len, reverse=True):
-        text = text.replace(word, "|")
-    for word in ("的", "了", "吗", "呢", "啊", "吧"):
+    for word in sorted(STOP_WORDS, key=lambda w: (-len(w), w)):
         text = text.replace(word, "|")
     keys = set()
-    for chunk in re.split(r"[|，。！？、\s]+", text):
-        if len(chunk) < 2:
-            continue
-        keys.add(chunk)
-        for syn in SYNONYMS.get(chunk, []):
-            keys.add(syn)
+    for chunk in re.split(r"[|，。！？、,.!?的了吗呢啊吧\s]+", text):
+        if len(chunk) >= 2:
+            keys.add(chunk)
+        if expand:
+            keys.update(SYNONYMS.get(chunk, ()))
     return keys
 
 
-def build_index():
-    """倒排 + 文档频率，用于 BM25 风格打分。"""
+def build_index(corpus=CORPUS):
+    """保存倒排表和每篇文档的长度、标签、正文。"""
     postings = {}
-    doc_tokens = {}
-    for doc_id, text, tag in CORPUS:
-        toks = tokenize(text)
-        doc_tokens[doc_id] = (toks, tag)
-        for tok in toks:
-            postings.setdefault(tok, set()).add(doc_id)
-    return postings, doc_tokens
+    docs = {}
+    for doc_id, text, tag in corpus:
+        if doc_id in docs:
+            raise ValueError(f"重复的文档 ID {doc_id}")
+        tokens = tokenize(text)
+        docs[doc_id] = (len(tokens), tag, text)
+        for token in tokens:
+            postings.setdefault(token, set()).add(doc_id)
+    return postings, docs
 
 
-def score(query_tokens, postings, doc_tokens):
-    n_docs = len(CORPUS)
+def score(query_tokens, postings, docs):
+    """只访问命中的倒排列表，按原有的 IDF 和文档长度公式打分。"""
+    totals = {}
+    for token in sorted(set(query_tokens)):
+        matches = postings.get(token)
+        if not matches:
+            continue
+        df = len(matches)
+        idf = math.log(1 + (len(docs) - df + 0.5) / (df + 0.5))
+        for doc_id in matches:
+            totals[doc_id] = totals.get(doc_id, 0.0) + idf
+
     results = []
-    for doc_id, (toks, tag) in doc_tokens.items():
-        s = 0.0
-        for tok in query_tokens:
-            if tok not in toks:
-                continue
-            df = len(postings[tok])
-            idf = math.log(1 + (n_docs - df + 0.5) / (df + 0.5))
-            # 文档长度归一（简化的 BM25）
-            s += idf * (1.0 / (1.0 + len(toks) / 40.0))
-        if s > 0:
-            results.append((round(s, 3), doc_id, tag, CORPUS[[c[0] for c in CORPUS].index(doc_id)][1]))
+    for doc_id, total in totals.items():
+        length, tag, text = docs[doc_id]
+        results.append((round(total / (1.0 + length / 40.0), 3), doc_id, tag, text))
     results.sort(key=lambda row: (-row[0], row[1]))
     return results
+
+
+def query_tokens(question, mode):
+    if mode == "raw":
+        return tokenize(question)
+    if mode not in ("keywords", "expanded"):
+        raise ValueError(f"未知模式 {mode}")
+    keys = extract_keywords(question, expand=mode == "expanded")
+    return {tok for key in keys for tok in tokenize(key)}
 
 
 def main():
@@ -127,27 +139,22 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="问句 -> 关键词 -> 打分排序 的最小演示")
     parser.add_argument("question", help="要检索的问题")
-    parser.add_argument("--raw", action="store_true", help="不做关键词抽取，整句扔进去（对照组）")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--keywords", action="store_true", help="仅抽词，不做同义扩展")
+    modes.add_argument("--raw", action="store_true", help="不做关键词抽取，整句扔进去（对照组）")
     parser.add_argument("--k", type=int, default=5, help="返回条数，默认 5")
     args = parser.parse_args()
 
-    postings, doc_tokens = build_index()
-
-    if args.raw:
-        query_tokens = tokenize(args.question)
-        mode = "原句直查（对照组）"
-    else:
-        keys = extract_keywords(args.question)
-        query_tokens = set()
-        for key in keys:
-            query_tokens |= tokenize(key)
-        mode = "抽词 + 同义扩展"
+    if args.k < 1:
+        parser.error("--k 必须大于 0")
+    mode = "raw" if args.raw else "keywords" if args.keywords else "expanded"
+    if mode != "raw":
+        keys = extract_keywords(args.question, expand=mode == "expanded")
         print("抽取到的查询词：" + "、".join(sorted(keys)) if keys else "（没抽到有效查询词）")
-
-    results = score(query_tokens, postings, doc_tokens)[: args.k]
-    print(f"模式：{mode}")
+    results = score(query_tokens(args.question, mode), *build_index())[:args.k]
+    print("模式：" + {"raw": "原句直查", "keywords": "仅抽词", "expanded": "抽词 + 同义扩展"}[mode])
     if not results:
-        print("No hits — 换一组关键词再试（这正是 README 第 4 节想说明的问题）")
+        print("没有匹配的记忆。")
         return
     for rank, (s, doc_id, tag, text) in enumerate(results, 1):
         print(f"{rank}. [{doc_id}/{tag}] score={s}  {text}")
